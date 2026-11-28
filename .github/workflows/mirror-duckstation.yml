@@ -1,0 +1,79 @@
+name: Mirror DuckStation AppImage
+
+on:
+  schedule:
+    - cron: "15 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check upstream AppImage
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          ASSET_JSON=$(gh api repos/stenzek/duckstation/releases/tags/latest \
+            --jq '.assets[] | select(.name == "DuckStation-x64.AppImage")')
+
+          ASSET_URL=$(echo "$ASSET_JSON" | jq -r '.browser_download_url // empty')
+          ASSET_DIGEST=$(echo "$ASSET_JSON" | jq -r '.digest // empty')
+          ASSET_UPDATED_AT=$(echo "$ASSET_JSON" | jq -r '.updated_at // empty')
+
+          if [ -z "$ASSET_URL" ] || [ -z "$ASSET_DIGEST" ] || [ -z "$ASSET_UPDATED_AT" ]; then
+            echo "Failed to get DuckStation-x64.AppImage metadata from upstream latest release" >&2
+            exit 1
+          fi
+
+          UPSTREAM_SHA256="${ASSET_DIGEST#sha256:}"
+          TS=$(date -u -d "$ASSET_UPDATED_AT" +"%Y%m%d.%H%M")
+          VERSION="${TS}-${UPSTREAM_SHA256:0:7}"
+          TAG="duckstation/${VERSION}"
+
+          ALREADY_MIRRORED=$(gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name | startswith(\"duckstation/\")) | select((.body // \"\") | contains(\"sha256:${UPSTREAM_SHA256}\")) | .tag_name")
+
+          if [ -n "$ALREADY_MIRRORED" ]; then
+            echo "Already mirrored in ${ALREADY_MIRRORED}, skipping."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "New upstream AppImage detected: version=${VERSION}, sha256=${UPSTREAM_SHA256}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset_url=${ASSET_URL}" >> "$GITHUB_OUTPUT"
+          echo "updated_at=${ASSET_UPDATED_AT}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${UPSTREAM_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Download, verify and publish release
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          curl -fL --retry 5 --retry-all-errors -o DuckStation-x64.AppImage "${{ steps.check.outputs.asset_url }}"
+
+          ACTUAL_SHA256=$(sha256sum DuckStation-x64.AppImage | awk '{print $1}')
+          if [ "$ACTUAL_SHA256" != "${{ steps.check.outputs.sha256 }}" ]; then
+            echo "SHA256 mismatch (upstream updated mid-download?): expected ${{ steps.check.outputs.sha256 }}, got ${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
+
+          NOTES=$(printf 'Mirrored from `stenzek/duckstation` `latest`.\n\n- Updated at: `%s`\n- Digest: `sha256:%s`\n' \
+            "${{ steps.check.outputs.updated_at }}" "$ACTUAL_SHA256")
+
+          gh release create "${{ steps.check.outputs.tag }}" \
+            DuckStation-x64.AppImage \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.ref_name }}" \
+            --title "DuckStation ${{ steps.check.outputs.version }}" \
+            --notes "$NOTES"
